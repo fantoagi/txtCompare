@@ -16,9 +16,16 @@ from tkinter import filedialog, messagebox, ttk
 try:
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment
+    try:
+        from openpyxl.cell.rich_text import CellRichText, TextBlock
+        from openpyxl.cell.text import InlineFont
+        HAS_RICH_TEXT = True
+    except ImportError:
+        HAS_RICH_TEXT = False
     HAS_OPENPYXL = True
 except ImportError:
     HAS_OPENPYXL = False
+    HAS_RICH_TEXT = False
 
 # 中英文标点、空白字符（用于归一化时忽略）
 PUNCT_AND_WHITESPACE = re.compile(
@@ -27,29 +34,108 @@ PUNCT_AND_WHITESPACE = re.compile(
     r'[\]\[\\\'".,;:!?()（）【】《》「」『』、。，；：！？—…\s]+'
 )
 
+# 语气词停用表（ASR 评测常忽略）
+FILLER_WORDS = frozenset('啊呢吧哦嗯噢呃嘿喃嘛呀哎唉哈')
 
-def normalize_for_compare(text: str) -> str:
-    """归一化文本：换行直接拼接（不加空格），标点等替换为空格，多个连续空格合并为一个"""
-    s = re.sub(r'[\r\n]+', '', text)  # 换行直接接上前一行，不加空格
+
+def normalize_for_compare(text: str, ignore_filler: bool = False) -> str:
+    """归一化文本：换行直接拼接，标点替换为空格。ignore_filler 时移除语气词（按字符级）"""
+    s = re.sub(r'[\r\n]+', '', text)
     s = PUNCT_AND_WHITESPACE.sub(' ', s)
-    return ' '.join(s.split())
+    s = ' '.join(s.split())
+    if ignore_filler:
+        s = ''.join(c for c in s if c not in FILLER_WORDS)
+        s = ' '.join(s.split())
+    return s
+
+
+def _trim_highlight_spaces(text: str, start: int, end: int) -> tuple:
+    """去除高亮区间首尾的空格，避免将空格计入差异"""
+    while start < end and text[start:start+1].isspace():
+        start += 1
+    while end > start and text[end-1:end].isspace():
+        end -= 1
+    return start, end
 
 
 def compute_diff_highlights(norm_a: str, norm_b: str):
-    """基于归一化文本计算差异区间（字符级 diff，颗粒度更细）"""
+    """基于归一化文本计算差异区间（字符级 diff），首尾空格不计入差异"""
     sm = difflib.SequenceMatcher(None, norm_a, norm_b)
     highlights_a, highlights_b = [], []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == 'equal':
             continue
         if tag == 'replace':
-            highlights_a.append((i1, i2, 'change'))
-            highlights_b.append((j1, j2, 'change'))
+            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
+            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
+            if sa < ea:
+                highlights_a.append((sa, ea, 'change'))
+            if sb < eb:
+                highlights_b.append((sb, eb, 'change'))
         elif tag == 'delete':
-            highlights_a.append((i1, i2, 'remove'))
+            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
+            if sa < ea:
+                highlights_a.append((sa, ea, 'remove'))
         elif tag == 'insert':
-            highlights_b.append((j1, j2, 'add'))
+            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
+            if sb < eb:
+                highlights_b.append((sb, eb, 'add'))
     return highlights_a, highlights_b
+
+
+def compute_aligned_diff(norm_a: str, norm_b: str):
+    """
+    空白对齐：构建等长对齐文本，删除/插入处在另一侧补空格，使相同内容保持同一水平线。
+    返回: (aligned_a, aligned_b, highlights_a, highlights_b)
+    """
+    sm = difflib.SequenceMatcher(None, norm_a, norm_b)
+    buf_a, buf_b = [], []
+    highlights_a, highlights_b = [], []
+    pos_a, pos_b = 0, 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal':
+            seg = norm_a[i1:i2]
+            buf_a.append(seg)
+            buf_b.append(seg)
+            pos_a += len(seg)
+            pos_b += len(seg)
+        elif tag == 'replace':
+            seg_a = norm_a[i1:i2]
+            seg_b = norm_b[j1:j2]
+            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
+            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
+            max_len = max(len(seg_a), len(seg_b))
+            pad_a = seg_a + ' ' * (max_len - len(seg_a))
+            pad_b = seg_b + ' ' * (max_len - len(seg_b))
+            buf_a.append(pad_a)
+            buf_b.append(pad_b)
+            if sa < ea:
+                highlights_a.append((pos_a + (sa - i1), pos_a + (ea - i1), 'change'))
+            if sb < eb:
+                highlights_b.append((pos_b + (sb - j1), pos_b + (eb - j1), 'change'))
+            pos_a += max_len
+            pos_b += max_len
+        elif tag == 'delete':
+            seg = norm_a[i1:i2]
+            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
+            buf_a.append(seg)
+            buf_b.append(' ' * len(seg))
+            if sa < ea:
+                highlights_a.append((pos_a + (sa - i1), pos_a + (ea - i1), 'remove'))
+            pos_a += len(seg)
+            pos_b += len(seg)
+        elif tag == 'insert':
+            seg = norm_b[j1:j2]
+            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
+            buf_a.append(' ' * len(seg))
+            buf_b.append(seg)
+            if sb < eb:
+                highlights_b.append((pos_b + (sb - j1), pos_b + (eb - j1), 'add'))
+            pos_a += len(seg)
+            pos_b += len(seg)
+    aligned_a = ''.join(buf_a)
+    aligned_b = ''.join(buf_b)
+    return aligned_a, aligned_b, highlights_a, highlights_b
 
 
 def apply_highlights_to_text_widget(widget: tk.Text, text: str, highlights: list):
@@ -62,12 +148,12 @@ def apply_highlights_to_text_widget(widget: tk.Text, text: str, highlights: list
             widget.tag_add(tag, f'1.0+{start}c', f'1.0+{end}c')
 
 
-def has_content_diff(path_a: Path, path_b: Path) -> bool:
+def has_content_diff(path_a: Path, path_b: Path, ignore_filler: bool = False) -> bool:
     """判断两个文件内容是否有差异（归一化后比较）"""
     try:
         raw_a = path_a.read_text(encoding='utf-8', errors='replace')
         raw_b = path_b.read_text(encoding='utf-8', errors='replace')
-        return normalize_for_compare(raw_a) != normalize_for_compare(raw_b)
+        return normalize_for_compare(raw_a, ignore_filler) != normalize_for_compare(raw_b, ignore_filler)
     except Exception:
         return True
 
@@ -82,7 +168,7 @@ def _split_phrases(text: str) -> list:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _build_phrase_positions(raw: str, norm: str) -> list:
+def _build_phrase_positions(raw: str, norm: str, ignore_filler: bool = False) -> list:
     """
     构建短语在归一化文本中的位置映射。
     在 norm 中按顺序查找每个短语的归一化形式，得到 (start, end, phrase)。
@@ -92,7 +178,7 @@ def _build_phrase_positions(raw: str, norm: str) -> list:
     result = []
     search_start = 0
     for p in phrases:
-        norm_p = normalize_for_compare(p)
+        norm_p = normalize_for_compare(p, ignore_filler)
         if not norm_p:
             continue
         idx = norm.find(norm_p, search_start)
@@ -115,14 +201,13 @@ def _phrase_at_position(phrase_positions: list, pos: int) -> str:
     return phrase_positions[-1][2] if phrase_positions else ''
 
 
-def extract_diff_segments(raw_a: str, raw_b: str, norm_a: str, norm_b: str) -> list:
+def extract_diff_segments(raw_a: str, raw_b: str, norm_a: str, norm_b: str, ignore_filler: bool = False) -> list:
     """
     从归一化文本中提取差异片段，按差异位置提取对应短语作为上下文。
-    导出内容与界面差异一一对应，且包含差异所在短语便于理解上下文。
     返回: [(差异类型, 内容A, 内容B), ...]
     """
-    pos_a = _build_phrase_positions(raw_a, norm_a)
-    pos_b = _build_phrase_positions(raw_b, norm_b)
+    pos_a = _build_phrase_positions(raw_a, norm_a, ignore_filler)
+    pos_b = _build_phrase_positions(raw_b, norm_b, ignore_filler)
 
     sm = difflib.SequenceMatcher(None, norm_a, norm_b)
     segments = []
@@ -155,11 +240,182 @@ def extract_diff_segments(raw_a: str, raw_b: str, norm_a: str, norm_b: str) -> l
     return segments
 
 
-def build_file_list(dir_a: Path, dir_b: Path) -> list:
+def _should_filter_filler_only(ref: str, hyp: str) -> bool:
+    """若差异仅为语气词（Ref/Hyp 去掉语气词后无实质差异），返回 True 表示应过滤"""
+    ref_clean = ''.join(c for c in ref if c not in FILLER_WORDS and not c.isspace())
+    hyp_clean = ''.join(c for c in hyp if c not in FILLER_WORDS and not c.isspace())
+    return ref_clean == hyp_clean
+
+
+def _get_context_phrases(phrase_positions: list, norm_pos: int) -> tuple:
+    """
+    根据归一化位置获取前文、当前句、后文。
+    返回: (prev_phrase, current_phrase, next_phrase)
+    """
+    prev_phrase = '(当前句开头)'
+    current_phrase = ''
+    next_phrase = '(当前句结尾)'
+    idx = -1
+    for i, (start, end, phrase) in enumerate(phrase_positions):
+        if start <= norm_pos < end:
+            idx = i
+            current_phrase = phrase
+            break
+    if idx < 0 and phrase_positions:
+        for i, (start, end, phrase) in enumerate(phrase_positions):
+            if norm_pos < end:
+                idx = i
+                current_phrase = phrase
+                break
+    if idx >= 0:
+        prev_phrase = phrase_positions[idx - 1][2] if idx > 0 else '(当前句开头)'
+        next_phrase = phrase_positions[idx + 1][2] if idx + 1 < len(phrase_positions) else '(当前句结尾)'
+    return prev_phrase, current_phrase, next_phrase
+
+
+def extract_export_rows(
+    filename: str,
+    raw_a: str,
+    raw_b: str,
+    norm_a: str,
+    norm_b: str,
+    ignore_filler: bool = False,
+    filter_filler_only: bool = True,
+) -> list:
+    """
+    按 opcode 提取导出行，用于新表结构。
+    返回: [{
+        'filename': str,
+        'error_type': '替换 (Sub)' | '插入 (Ins)' | '删除 (Del)',
+        'error_pair': 'Ref -> Hyp',
+        'prev_context': str,
+        'error_sentence_marked': str,  # 纯文本，带 [] 标记
+        'next_context': str,
+        'ref_seg': str,   # 用于富文本
+        'hyp_seg': str,
+        'phrase_ref': str,
+        'phrase_hyp': str,
+    }, ...]
+    """
+    pos_a = _build_phrase_positions(raw_a, norm_a, ignore_filler)
+    pos_b = _build_phrase_positions(raw_b, norm_b, ignore_filler)
+    rows = []
+    sm = difflib.SequenceMatcher(None, norm_a, norm_b)
+    opcodes = list(sm.get_opcodes())
+
+    for k, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == 'equal':
+            continue
+        ref_seg = norm_a[i1:i2].strip() if i2 > i1 else ''
+        hyp_seg = norm_b[j1:j2].strip() if j2 > j1 else ''
+        if not ref_seg and not hyp_seg:
+            continue
+        # 勾选「过滤」→ 跳过仅语气词差异；不勾选→ 不过滤
+        if filter_filler_only and _should_filter_filler_only(ref_seg, hyp_seg):
+            continue
+
+        mid_a = (i1 + i2) // 2 if i2 > i1 else i1
+        mid_b = (j1 + j2) // 2 if j2 > j1 else j1
+        prev_a, curr_a, next_a = _get_context_phrases(pos_a, mid_a)
+        prev_b, curr_b, next_b = _get_context_phrases(pos_b, mid_b)
+        prev_ctx = prev_a or prev_b or '(当前句开头)'
+        next_ctx = next_a or next_b or '(当前句结尾)'
+        phrase_ref = curr_a or ref_seg
+        phrase_hyp = curr_b or hyp_seg
+
+        if tag == 'replace':
+            error_type = '替换 (Sub)'
+            error_pair = f'{ref_seg} -> {hyp_seg}'
+            err_sent = _build_marked_sentence(phrase_ref, phrase_hyp, ref_seg, hyp_seg, 'replace')
+        elif tag == 'delete':
+            error_type = '删除 (Del)'
+            error_pair = f'{ref_seg} -> 空'
+            err_sent = _build_marked_sentence(phrase_ref, phrase_hyp, ref_seg, '', 'delete')
+        else:
+            error_type = '插入 (Ins)'
+            error_pair = f'空 -> {hyp_seg}'
+            err_sent = _build_marked_sentence(phrase_ref, phrase_hyp, '', hyp_seg, 'insert')
+
+        rows.append({
+            'filename': filename,
+            'error_type': error_type,
+            'error_pair': error_pair,
+            'prev_context': prev_ctx,
+            'error_sentence_marked': err_sent,
+            'next_context': next_ctx,
+            'ref_seg': ref_seg,
+            'hyp_seg': hyp_seg,
+            'phrase_ref': phrase_ref,
+            'phrase_hyp': phrase_hyp,
+            'tag': tag,
+        })
+    return rows
+
+
+def _build_marked_sentence(phrase_ref: str, phrase_hyp: str, ref_seg: str, hyp_seg: str, tag: str) -> str:
+    """
+    构建带 [] 标记的错误发生句。
+    - replace: 在 Ref 句中用 [ref] 标出被替换部分
+    - delete: 在 Ref 句中用 [ref] 标出被删部分
+    - insert: 在 Hyp 句中用 [hyp] 标出新增部分
+    """
+    if tag == 'replace' or tag == 'delete':
+        if ref_seg and ref_seg in phrase_ref:
+            return phrase_ref.replace(ref_seg, f'[{ref_seg}]', 1)
+        return f'[{ref_seg}]' + (phrase_ref or '')
+    else:
+        if hyp_seg and hyp_seg in phrase_hyp:
+            return phrase_hyp.replace(hyp_seg, f'[{hyp_seg}]', 1)
+        return (phrase_hyp or '') + f'[{hyp_seg}]'
+
+
+def _build_rich_text_for_row(r: dict):
+    """
+    根据导出行构建 Excel 富文本：错误发生句中差异部分着色（红=删除/Ref，绿=新增/Hyp）。
+    """
+    if not HAS_OPENPYXL or not HAS_RICH_TEXT:
+        return None
+    red = InlineFont(color='00CC0000')
+    green = InlineFont(color='00008000')
+    default = InlineFont()
+    tag = r.get('tag', '')
+    phrase_ref = r.get('phrase_ref', '')
+    phrase_hyp = r.get('phrase_hyp', '')
+    ref_seg = r.get('ref_seg', '')
+    hyp_seg = r.get('hyp_seg', '')
+    if tag == 'replace':
+        phrase = phrase_ref or phrase_hyp
+        diff_seg = ref_seg
+        is_deleted = True
+    elif tag == 'delete':
+        phrase = phrase_ref
+        diff_seg = ref_seg
+        is_deleted = True
+    elif tag == 'insert':
+        phrase = phrase_hyp
+        diff_seg = hyp_seg
+        is_deleted = False
+    else:
+        return None
+    if not phrase:
+        return None
+    font_diff = red if is_deleted else green
+    if not diff_seg or diff_seg not in phrase:
+        return CellRichText(TextBlock(default, phrase))
+    idx = phrase.find(diff_seg)
+    parts = []
+    if idx > 0:
+        parts.append(TextBlock(default, phrase[:idx]))
+    parts.append(TextBlock(font_diff, diff_seg))
+    if idx + len(diff_seg) < len(phrase):
+        parts.append(TextBlock(default, phrase[idx + len(diff_seg):]))
+    return CellRichText(*parts)
+
+
+def build_file_list(dir_a: Path, dir_b: Path, ignore_filler: bool = False) -> list:
     """
     构建全量文件列表，同名对齐。
     返回: [(name, path_a|None, path_b|None, status)]
-    status: 'diff'|'same'|'only_a'|'only_b'
     """
     files_a = {f.name: f for f in dir_a.glob('*.txt')}
     files_b = {f.name: f for f in dir_b.glob('*.txt')}
@@ -169,7 +425,7 @@ def build_file_list(dir_a: Path, dir_b: Path) -> list:
         pa = files_a.get(name)
         pb = files_b.get(name)
         if pa and pb:
-            status = 'diff' if has_content_diff(pa, pb) else 'same'
+            status = 'diff' if has_content_diff(pa, pb, ignore_filler) else 'same'
         elif pa:
             status = 'only_a'
         else:
@@ -190,6 +446,10 @@ class MainWindow:
         self.dir_b_var = tk.StringVar()
         self.file_list_data: list = []
         self.show_normalized = tk.BooleanVar(value=True)
+        self.use_aligned = tk.BooleanVar(value=True)
+        self.ignore_filler = tk.BooleanVar(value=False)
+        self.filter_filler_export = tk.BooleanVar(value=False)  # 默认不勾选=不过滤；勾选=过滤仅语气词差异
+        self.use_rich_text_export = tk.BooleanVar(value=True)
 
         self._setup_styles()
 
@@ -222,6 +482,8 @@ class MainWindow:
         btn_bar.grid(row=0, column=2, padx=(8, 0), sticky='e')
         ttk.Button(btn_bar, text='加载对比', command=self._load_compare, style='Primary.TButton').pack(side=tk.LEFT, padx=2)
         ttk.Button(btn_bar, text='批量导出差异', command=self._batch_export_diff, style='Primary.TButton').pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(btn_bar, text='过滤语气词差异', variable=self.filter_filler_export).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(btn_bar, text='富文本高亮', variable=self.use_rich_text_export).pack(side=tk.LEFT, padx=2)
 
         # ========== 中部：文件列表（左右分块） ==========
         main_paned = ttk.PanedWindow(self.root, orient=tk.VERTICAL)
@@ -261,15 +523,27 @@ class MainWindow:
 
         content_toolbar = ttk.Frame(content_frame, padding=2)
         content_toolbar.pack(fill=tk.X)
-        content_toolbar.columnconfigure(1, weight=1)
+        content_toolbar.columnconfigure(3, weight=1)
         ttk.Checkbutton(
             content_toolbar,
             text='显示归一化内容（忽略换行/标点）',
             variable=self.show_normalized,
             command=self._refresh_content
         ).grid(row=0, column=0, sticky='w')
+        ttk.Checkbutton(
+            content_toolbar,
+            text='空白对齐',
+            variable=self.use_aligned,
+            command=self._on_display_option_change
+        ).grid(row=0, column=1, sticky='w', padx=(8, 0))
+        ttk.Checkbutton(
+            content_toolbar,
+            text='忽略语气词（啊呢吧哦嗯等）',
+            variable=self.ignore_filler,
+            command=self._on_ignore_filler_change
+        ).grid(row=0, column=2, sticky='w', padx=(8, 0))
         self.content_hint = ttk.Label(content_toolbar, text='双击文件查看内容对比', foreground='gray')
-        self.content_hint.grid(row=0, column=1, sticky='w', padx=8)
+        self.content_hint.grid(row=0, column=3, sticky='w', padx=8)
 
         content_paned = ttk.PanedWindow(content_frame, orient=tk.HORIZONTAL)
         content_paned.pack(fill=tk.BOTH, expand=True)
@@ -294,12 +568,35 @@ class MainWindow:
         scroll_tb.pack(side=tk.RIGHT, fill=tk.Y)
         self.text_b.config(yscrollcommand=scroll_tb.set)
 
-        self.text_a.tag_configure('add', background='#d4edda')
-        self.text_a.tag_configure('remove', background='#f8d7da')
-        self.text_a.tag_configure('change', background='#fff3cd')
-        self.text_b.tag_configure('add', background='#d4edda')
-        self.text_b.tag_configure('remove', background='#f8d7da')
-        self.text_b.tag_configure('change', background='#fff3cd')
+        self.text_a.tag_configure('add', background='#c8e6c9')
+        self.text_a.tag_configure('remove', background='#ffcdd2')
+        self.text_a.tag_configure('change', background='#fff9c4')
+        self.text_b.tag_configure('add', background='#c8e6c9')
+        self.text_b.tag_configure('remove', background='#ffcdd2')
+        self.text_b.tag_configure('change', background='#fff9c4')
+
+        self._sync_scroll_bind()
+
+        legend_frame = ttk.Frame(content_toolbar)
+        legend_frame.grid(row=0, column=4, sticky='e', padx=8)
+        ttk.Label(legend_frame, text='图例:', font=('', 8)).pack(side=tk.LEFT, padx=(0, 4))
+        for lbl, bg in [('删除', '#ffcdd2'), ('新增', '#c8e6c9'), ('修改', '#fff9c4')]:
+            f = ttk.Frame(legend_frame)
+            f.pack(side=tk.LEFT, padx=2)
+            tk.Label(f, text='  ', bg=bg, width=2).pack(side=tk.LEFT)
+            ttk.Label(f, text=lbl, font=('', 8)).pack(side=tk.LEFT)
+
+        self._diff_positions: list = []
+        diff_btn_frame = ttk.Frame(content_toolbar)
+        diff_btn_frame.grid(row=0, column=5, sticky='e', padx=4)
+        ttk.Button(diff_btn_frame, text='◀ 上一差异', width=10, command=self._prev_diff).pack(side=tk.LEFT, padx=2)
+        ttk.Button(diff_btn_frame, text='下一差异 ▶', width=10, command=self._next_diff).pack(side=tk.LEFT, padx=2)
+        self.root.bind('<F3>', lambda e: self._next_diff())
+
+        self._content_cache: dict = {}
+
+        self.cer_label = ttk.Label(content_toolbar, text='', foreground='gray', font=('', 8))
+        self.cer_label.grid(row=0, column=6, sticky='w', padx=8)
 
         # 状态栏
         status_frame = ttk.Frame(self.root)
@@ -342,14 +639,15 @@ class MainWindow:
 
         self.list_a.delete(0, tk.END)
         self.list_b.delete(0, tk.END)
+        self._content_cache.clear()
         self._clear_content()
         self.status_label.config(text='加载中...', foreground='gray')
         self.root.update_idletasks()
-        data = build_file_list(dir_a, dir_b)
+        data = build_file_list(dir_a, dir_b, self.ignore_filler.get())
         self._apply_file_list(data)
 
     def _batch_export_diff(self):
-        """批量对比选中目录下所有有差异的同名文件，将差异片段导出到 Excel"""
+        """批量对比选中目录下所有有差异的同名文件，按新表结构导出到 Excel"""
         if not HAS_OPENPYXL:
             messagebox.showerror('错误', '请先安装 openpyxl：python -m pip install openpyxl')
             return
@@ -376,75 +674,82 @@ class MainWindow:
         self.status_label.config(text='批量对比导出中...', foreground='gray')
         self.root.update_idletasks()
         try:
-            data = build_file_list(dir_a, dir_b)
+            ignore_f = self.ignore_filler.get()
+            filter_filler = self.filter_filler_export.get()
+            use_rich = self.use_rich_text_export.get()
+            data = build_file_list(dir_a, dir_b, ignore_f)
             diff_pairs = [(n, pa, pb) for n, pa, pb, s in data if s == 'diff' and pa and pb]
-            path_a_base = str(dir_a).rstrip('/\\')
-            path_b_base = str(dir_b).rstrip('/\\')
 
-            file_rows = []  # [(path_a, path_b, name, [(diff_type, content_a, content_b), ...]), ...]
+            # 导出 diff 始终基于完整文本（ignore_filler=False），否则无法检测仅语气词差异
+            all_rows = []
             for name, pa, pb in diff_pairs:
-                path_a_str = f"{path_a_base}\\{name}" if path_a_base else name
-                path_b_str = f"{path_b_base}\\{name}" if path_b_base else name
                 try:
                     raw_a = pa.read_text(encoding='utf-8', errors='replace')
                     raw_b = pb.read_text(encoding='utf-8', errors='replace')
-                    norm_a = normalize_for_compare(raw_a)
-                    norm_b = normalize_for_compare(raw_b)
-                    segments = extract_diff_segments(raw_a, raw_b, norm_a, norm_b)
-                    file_rows.append((path_a_str, path_b_str, name, segments))
+                    norm_a = normalize_for_compare(raw_a, False)
+                    norm_b = normalize_for_compare(raw_b, False)
+                    rows = extract_export_rows(
+                        name, raw_a, raw_b, norm_a, norm_b,
+                        ignore_filler=False,
+                        filter_filler_only=filter_filler,
+                    )
+                    all_rows.extend(rows)
                 except Exception as e:
-                    file_rows.append((path_a_str, path_b_str, name, [('读取失败', str(e), '')]))
+                    all_rows.append({
+                        'filename': name,
+                        'error_type': '读取失败',
+                        'error_pair': str(e),
+                        'prev_context': '',
+                        'error_sentence_marked': '',
+                        'next_context': '',
+                        'ref_seg': '',
+                        'hyp_seg': '',
+                        'phrase_ref': '',
+                        'phrase_hyp': '',
+                        'tag': 'equal',
+                    })
 
+            headers = ['文件名', '错误类型', '差异字词对 (Ref -> Hyp)', '前文语境', '错误发生句 (带标记)', '后文语境']
             wb = Workbook()
             ws = wb.active
             ws.title = '差异汇总'
-            headers = ['文件A路径', '文件B路径', '文件名', '差异类型', '内容A', '内容B']
             for c, h in enumerate(headers, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.font = Font(bold=True)
                 cell.alignment = Alignment(wrap_text=True)
 
-            row_num = 2
-            for path_a_str, path_b_str, name, segments in file_rows:
-                if not segments:
-                    continue
-                start_row = row_num
-                for diff_type, content_a, content_b in segments:
-                    ws.cell(row=row_num, column=1, value=path_a_str)
-                    ws.cell(row=row_num, column=2, value=path_b_str)
-                    ws.cell(row=row_num, column=3, value=name)
-                    ws.cell(row=row_num, column=4, value=diff_type)
-                    ws.cell(row=row_num, column=5, value=content_a)
-                    ws.cell(row=row_num, column=6, value=content_b)
-                    for c in range(1, 7):
-                        ws.cell(row=row_num, column=c).alignment = Alignment(wrap_text=True, vertical='top')
-                    row_num += 1
-                end_row = row_num - 1
-                if end_row > start_row:
-                    ws.merge_cells(start_row=start_row, start_column=1, end_row=end_row, end_column=1)
-                    ws.merge_cells(start_row=start_row, start_column=2, end_row=end_row, end_column=2)
-                    ws.merge_cells(start_row=start_row, start_column=3, end_row=end_row, end_column=3)
-                    merged_cell_a = ws.cell(row=start_row, column=1)
-                    merged_cell_a.alignment = Alignment(wrap_text=True, vertical='top')
-                    merged_cell_b = ws.cell(row=start_row, column=2)
-                    merged_cell_b.alignment = Alignment(wrap_text=True, vertical='top')
-                    merged_cell_b = ws.cell(row=start_row, column=3)
-                    merged_cell_b.alignment = Alignment(wrap_text=True, vertical='top')
+            for row_num, r in enumerate(all_rows, start=2):
+                ws.cell(row=row_num, column=1, value=r['filename'])
+                ws.cell(row=row_num, column=2, value=r['error_type'])
+                ws.cell(row=row_num, column=3, value=r['error_pair'])
+                ws.cell(row=row_num, column=4, value=r['prev_context'])
+                if use_rich and r['tag'] in ('replace', 'delete', 'insert'):
+                    rt = _build_rich_text_for_row(r)
+                    if rt is not None:
+                        ws.cell(row=row_num, column=5).value = rt
+                    else:
+                        ws.cell(row=row_num, column=5, value=r['error_sentence_marked'])
+                else:
+                    ws.cell(row=row_num, column=5, value=r['error_sentence_marked'])
+                ws.cell(row=row_num, column=6, value=r['next_context'])
+                for c in range(1, 7):
+                    ws.cell(row=row_num, column=c).alignment = Alignment(wrap_text=True, vertical='top')
 
-            ws.column_dimensions['A'].width = 50
-            ws.column_dimensions['B'].width = 50
-            ws.column_dimensions['E'].width = 40
-            ws.column_dimensions['F'].width = 40
+            ws.column_dimensions['A'].width = 18
+            ws.column_dimensions['B'].width = 14
+            ws.column_dimensions['C'].width = 28
+            ws.column_dimensions['D'].width = 25
+            ws.column_dimensions['E'].width = 45
+            ws.column_dimensions['F'].width = 25
             wb.save(path)
-            total_rows = sum(len(seg) for _, _, _, seg in file_rows)
-            self.status_label.config(text=f'已导出 {total_rows} 条差异到 {path}', foreground='')
-            messagebox.showinfo('完成', f'已导出 {total_rows} 条差异到\n{path}')
+            self.status_label.config(text=f'已导出 {len(all_rows)} 条差异到 {path}', foreground='')
+            messagebox.showinfo('完成', f'已导出 {len(all_rows)} 条差异到\n{path}')
         except Exception as e:
             self.status_label.config(text='导出失败', foreground='#c00')
             messagebox.showerror('错误', f'导出失败：{e}')
 
-    def _apply_file_list(self, file_list_data: list):
-        """应用加载完成的文件列表"""
+    def _apply_file_list(self, file_list_data: list, restore_filename: str = None):
+        """应用加载完成的文件列表。restore_filename 为要恢复选中的文件名"""
         self.file_list_data = file_list_data
         status_map = {'diff': '◆', 'same': '○', 'only_a': '仅A', 'only_b': '仅B'}
 
@@ -468,17 +773,25 @@ class MainWindow:
             foreground=''
         )
         if self.file_list_data:
-            self.list_a.selection_set(0)
-            self.list_b.selection_set(0)
-            self._load_selected()  # 自动加载第一项
+            select_idx = 0
+            if restore_filename:
+                for i, (name, _, _, _) in enumerate(self.file_list_data):
+                    if name == restore_filename:
+                        select_idx = i
+                        break
+            self.list_a.selection_set(select_idx)
+            self.list_b.selection_set(select_idx)
+            self._load_selected()
 
     def _clear_content(self):
         self.text_a.delete('1.0', tk.END)
         self.text_b.delete('1.0', tk.END)
         self.content_hint.config(text='双击文件查看内容对比', foreground='gray')
+        self.cer_label.config(text='')
+        self._diff_positions = []
 
     def _load_selected(self):
-        """加载当前选中的文件对比"""
+        """加载当前选中的文件对比（带缓存）"""
         sel = self.list_a.curselection() or self.list_b.curselection()
         idx = sel[0] if sel else -1
         if idx < 0 or idx >= len(self.file_list_data):
@@ -497,22 +810,56 @@ class MainWindow:
             self.content_hint.config(text=f'「{name}」仅存在于一侧，无法对比内容', foreground='gray')
             return
 
+        ignore_f = self.ignore_filler.get()
+        use_alg = self.use_aligned.get()
+        cache_key = (str(pa), str(pb), ignore_f, use_alg)
+        if cache_key in self._content_cache:
+            c = self._content_cache[cache_key]
+            self._apply_content(c[0], c[1], c[2], c[3], c[4], c[5], name, c[6] if len(c) > 6 else None, c[7] if len(c) > 7 else None)
+            return
+
         self.content_hint.config(text=f'加载中: {name}...', foreground='')
         self.root.update_idletasks()
         try:
             raw_a = pa.read_text(encoding='utf-8', errors='replace')
             raw_b = pb.read_text(encoding='utf-8', errors='replace')
-            norm_a = normalize_for_compare(raw_a)
-            norm_b = normalize_for_compare(raw_b)
-            h_a, h_b = compute_diff_highlights(norm_a, norm_b)
-            self._apply_content(raw_a, raw_b, norm_a, norm_b, h_a, h_b, name)
+            norm_a = normalize_for_compare(raw_a, ignore_f)
+            norm_b = normalize_for_compare(raw_b, ignore_f)
+            if use_alg and self.show_normalized.get():
+                aligned_a, aligned_b, h_a, h_b = compute_aligned_diff(norm_a, norm_b)
+                self._content_cache[cache_key] = (raw_a, raw_b, aligned_a, aligned_b, h_a, h_b, norm_a, norm_b)
+                self._apply_content(raw_a, raw_b, aligned_a, aligned_b, h_a, h_b, name, norm_a, norm_b)
+            else:
+                h_a, h_b = compute_diff_highlights(norm_a, norm_b)
+                self._content_cache[cache_key] = (raw_a, raw_b, norm_a, norm_b, h_a, h_b, norm_a, norm_b)
+                self._apply_content(raw_a, raw_b, norm_a, norm_b, h_a, h_b, name, norm_a, norm_b)
         except Exception as e:
             self._apply_content_error(str(e), name)
 
-    def _apply_content(self, raw_a, raw_b, norm_a, norm_b, h_a, h_b, name):
-        """应用加载完成的内容"""
+    def _apply_content(self, raw_a, raw_b, norm_a, norm_b, h_a, h_b, name, orig_norm_a=None, orig_norm_b=None):
+        """应用加载完成的内容。norm_a/norm_b 为展示用（可能为对齐后），orig_norm 用于 CER 计算"""
         self._last_content = (raw_a, raw_b, norm_a, norm_b, h_a, h_b)
         self.content_hint.config(text=f'对比: {name}', foreground='')
+        orig_a = orig_norm_a if orig_norm_a is not None else norm_a
+        orig_b = orig_norm_b if orig_norm_b is not None else norm_b
+        self._diff_positions = [(h[0], h[0]) for h in h_a] + [(h[0], h[0]) for h in h_b]
+        sm = difflib.SequenceMatcher(None, orig_a, orig_b)
+        ins, dlt, rpl = 0, 0, 0
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == 'replace':
+                sa, ea = _trim_highlight_spaces(orig_a, i1, i2)
+                sb, eb = _trim_highlight_spaces(orig_b, j1, j2)
+                rpl += max(ea - sa, eb - sb)
+            elif tag == 'delete':
+                sa, ea = _trim_highlight_spaces(orig_a, i1, i2)
+                dlt += ea - sa
+            elif tag == 'insert':
+                sb, eb = _trim_highlight_spaces(orig_b, j1, j2)
+                ins += eb - sb
+        self._diff_idx = -1
+        ref_len = max(len(orig_a.replace(' ', '')), 1)
+        cer = (ins + dlt + rpl) / ref_len * 100
+        self.cer_label.config(text=f'CER: {cer:.1f}% (漏字:{dlt} 多字:{ins} 错字:{rpl})')
         self._refresh_content()
 
     def _apply_content_error(self, err_msg: str, name: str):
@@ -522,6 +869,42 @@ class MainWindow:
         self.text_b.delete('1.0', tk.END)
         self.text_b.insert('1.0', f'读取失败: {err_msg}')
         self.content_hint.config(text=f'对比: {name} (失败)', foreground='#c00')
+        self.cer_label.config(text='')
+
+    def _on_ignore_filler_change(self):
+        """忽略语气词切换：重新加载文件列表，保持当前选中文件"""
+        self._content_cache.clear()
+        if not self.dir_a_var.get().strip() or not self.dir_b_var.get().strip():
+            self._refresh_content()
+            return
+        # 保存当前选中文件名
+        restore_name = None
+        sel = self.list_a.curselection() or self.list_b.curselection()
+        if sel and self.file_list_data:
+            idx = sel[0]
+            if 0 <= idx < len(self.file_list_data):
+                restore_name = self.file_list_data[idx][0]
+        # 重建文件列表并恢复选中
+        dir_a = Path(self.dir_a_var.get().strip())
+        dir_b = Path(self.dir_b_var.get().strip())
+        if not dir_a.is_dir() or not dir_b.is_dir() or dir_a == dir_b:
+            self._refresh_content()
+            return
+        self.list_a.delete(0, tk.END)
+        self.list_b.delete(0, tk.END)
+        self._clear_content()
+        self.status_label.config(text='加载中...', foreground='gray')
+        self.root.update_idletasks()
+        data = build_file_list(dir_a, dir_b, self.ignore_filler.get())
+        self._apply_file_list(data, restore_filename=restore_name)
+
+    def _on_display_option_change(self):
+        """空白对齐切换：清除缓存并重新加载当前文件"""
+        self._content_cache.clear()
+        if self.file_list_data and (self.list_a.curselection() or self.list_b.curselection()):
+            self._load_selected()
+        else:
+            self._refresh_content()
 
     def _refresh_content(self):
         if not hasattr(self, '_last_content'):
@@ -533,6 +916,63 @@ class MainWindow:
         else:
             apply_highlights_to_text_widget(self.text_a, raw_a, [])
             apply_highlights_to_text_widget(self.text_b, raw_b, [])
+
+    def _sync_scroll_bind(self):
+        """绑定两侧文本框同步滚动"""
+        scrolls = []
+        for w in (self.text_a.master, self.text_b.master):
+            for c in w.winfo_children():
+                if isinstance(c, ttk.Scrollbar):
+                    scrolls.append(c)
+                    break
+        scroll_ta, scroll_tb = scrolls[0], scrolls[1] if len(scrolls) > 1 else scrolls[0]
+
+        def on_scroll(*args):
+            self.text_a.yview(*args)
+            self.text_b.yview(*args)
+
+        scroll_ta.config(command=on_scroll)
+        scroll_tb.config(command=on_scroll)
+
+        def set_scroll(first, last):
+            scroll_ta.set(first, last)
+            scroll_tb.set(first, last)
+            if getattr(self, '_scroll_syncing', False):
+                return
+            self._scroll_syncing = True
+            try:
+                self.text_a.yview_moveto(first)
+                self.text_b.yview_moveto(first)
+            finally:
+                self._scroll_syncing = False
+
+        self.text_a.config(yscrollcommand=set_scroll)
+        self.text_b.config(yscrollcommand=set_scroll)
+
+    def _prev_diff(self):
+        """滚动到上一个差异"""
+        if not self._diff_positions:
+            return
+        idx = getattr(self, '_diff_idx', 0) - 1
+        if idx < 0:
+            idx = len(self._diff_positions) - 1
+        self._diff_idx = idx
+        self._scroll_to_diff(idx)
+
+    def _next_diff(self):
+        """滚动到下一个差异"""
+        if not self._diff_positions:
+            return
+        idx = getattr(self, '_diff_idx', -1) + 1
+        if idx >= len(self._diff_positions):
+            idx = 0
+        self._diff_idx = idx
+        self._scroll_to_diff(idx)
+
+    def _scroll_to_diff(self, idx: int):
+        pos_a, pos_b = self._diff_positions[idx]
+        self.text_a.see(f'1.0+{pos_a}c')
+        self.text_b.see(f'1.0+{pos_b}c')
 
 
 def main():
