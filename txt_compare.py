@@ -58,20 +58,50 @@ def _trim_highlight_spaces(text: str, start: int, end: int) -> tuple:
     return start, end
 
 
+def _get_actual_diff_ranges(seg_a: str, seg_b: str) -> tuple:
+    """
+    对 replace 块做细粒度 diff，只返回实际不同的区间，避免高亮相同内容。
+    返回: (ranges_a, ranges_b) 各自为 [(start, end), ...] 列表
+    """
+    if seg_a == seg_b:
+        return [], []
+    sm = difflib.SequenceMatcher(None, seg_a, seg_b)
+    ranges_a, ranges_b = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal':
+            continue
+        if tag == 'replace':
+            sa, ea = _trim_highlight_spaces(seg_a, i1, i2)
+            sb, eb = _trim_highlight_spaces(seg_b, j1, j2)
+            if sa < ea:
+                ranges_a.append((sa, ea))
+            if sb < eb:
+                ranges_b.append((sb, eb))
+        elif tag == 'delete':
+            sa, ea = _trim_highlight_spaces(seg_a, i1, i2)
+            if sa < ea:
+                ranges_a.append((sa, ea))
+        elif tag == 'insert':
+            sb, eb = _trim_highlight_spaces(seg_b, j1, j2)
+            if sb < eb:
+                ranges_b.append((sb, eb))
+    return ranges_a, ranges_b
+
+
 def compute_diff_highlights(norm_a: str, norm_b: str):
-    """基于归一化文本计算差异区间（字符级 diff），首尾空格不计入差异"""
+    """基于归一化文本计算差异区间（字符级 diff），首尾空格不计入差异。replace 块仅高亮实际不同部分"""
     sm = difflib.SequenceMatcher(None, norm_a, norm_b)
     highlights_a, highlights_b = [], []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == 'equal':
             continue
         if tag == 'replace':
-            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
-            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
-            if sa < ea:
-                highlights_a.append((sa, ea, 'change'))
-            if sb < eb:
-                highlights_b.append((sb, eb, 'change'))
+            seg_a, seg_b = norm_a[i1:i2], norm_b[j1:j2]
+            ranges_a, ranges_b = _get_actual_diff_ranges(seg_a, seg_b)
+            for ra_start, ra_end in ranges_a:
+                highlights_a.append((i1 + ra_start, i1 + ra_end, 'change'))
+            for rb_start, rb_end in ranges_b:
+                highlights_b.append((j1 + rb_start, j1 + rb_end, 'change'))
         elif tag == 'delete':
             sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
             if sa < ea:
@@ -102,17 +132,16 @@ def compute_aligned_diff(norm_a: str, norm_b: str):
         elif tag == 'replace':
             seg_a = norm_a[i1:i2]
             seg_b = norm_b[j1:j2]
-            sa, ea = _trim_highlight_spaces(norm_a, i1, i2)
-            sb, eb = _trim_highlight_spaces(norm_b, j1, j2)
+            ranges_a, ranges_b = _get_actual_diff_ranges(seg_a, seg_b)
             max_len = max(len(seg_a), len(seg_b))
             pad_a = seg_a + ' ' * (max_len - len(seg_a))
             pad_b = seg_b + ' ' * (max_len - len(seg_b))
             buf_a.append(pad_a)
             buf_b.append(pad_b)
-            if sa < ea:
-                highlights_a.append((pos_a + (sa - i1), pos_a + (ea - i1), 'change'))
-            if sb < eb:
-                highlights_b.append((pos_b + (sb - j1), pos_b + (eb - j1), 'change'))
+            for ra_start, ra_end in ranges_a:
+                highlights_a.append((pos_a + ra_start, pos_a + ra_end, 'change'))
+            for rb_start, rb_end in ranges_b:
+                highlights_b.append((pos_b + rb_start, pos_b + rb_end, 'change'))
             pos_a += max_len
             pos_b += max_len
         elif tag == 'delete':
@@ -136,6 +165,95 @@ def compute_aligned_diff(norm_a: str, norm_b: str):
     aligned_a = ''.join(buf_a)
     aligned_b = ''.join(buf_b)
     return aligned_a, aligned_b, highlights_a, highlights_b
+
+
+# 全角空格，用于 Unified Diff 垂直对齐
+FULLWIDTH_SPACE = '\u3000'
+
+
+def compute_unified_diff_chunks(norm_a: str, norm_b: str, chunk_size: int = 45) -> list:
+    """
+    四阶段处理：opcode → 智能切块（仅在 Equal 处断）→ 垂直补位 → 返回可渲染的片段对。
+    每个 chunk: (text_a, text_b, highlights_a, highlights_b)
+    highlights 为 (start, end, tag) 列表，tag 为 'remove'|'change'|'add'
+    """
+    sm = difflib.SequenceMatcher(None, norm_a, norm_b)
+    opcodes = list(sm.get_opcodes())
+
+    # 第一阶段：动作序列 (tag, seg_a, seg_b, i1, i2, j1, j2)
+    blocks = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        seg_a = norm_a[i1:i2] if i2 > i1 else ''
+        seg_b = norm_b[j1:j2] if j2 > j1 else ''
+        sa, ea = _trim_highlight_spaces(norm_a, i1, i2) if seg_a else (i1, i1)
+        sb, eb = _trim_highlight_spaces(norm_b, j1, j2) if seg_b else (j1, j1)
+        blocks.append((tag, seg_a, seg_b, i1, i2, j1, j2, sa, ea, sb, eb))
+
+    # 第二阶段：智能切块（仅在 Equal 处断）
+    chunk_blocks = []
+    current = []
+    current_len = 0
+    for blk in blocks:
+        tag, seg_a, seg_b = blk[0], blk[1], blk[2]
+        blen = max(len(seg_a), len(seg_b)) if tag != 'equal' else len(seg_a)
+        current.append(blk)
+        current_len += blen
+
+        if tag == 'equal' and current_len >= chunk_size:
+            chunk_blocks.append(current)
+            current = []
+            current_len = 0
+        elif current_len >= chunk_size * 2:
+            chunk_blocks.append(current)
+            current = []
+            current_len = 0
+    if current:
+        chunk_blocks.append(current)
+
+    # 第三阶段：垂直补位 + 构建高亮
+    result = []
+    for blocks_in_chunk in chunk_blocks:
+        buf_a, buf_b = [], []
+        h_a, h_b = [], []
+        pos_a, pos_b = 0, 0
+        for blk in blocks_in_chunk:
+            tag, seg_a, seg_b, i1, i2, j1, j2, sa, ea, sb, eb = blk
+            if tag == 'equal':
+                buf_a.append(seg_a)
+                buf_b.append(seg_b)
+                pos_a += len(seg_a)
+                pos_b += len(seg_b)
+            elif tag == 'replace':
+                ranges_a, ranges_b = _get_actual_diff_ranges(seg_a, seg_b)
+                max_len = max(len(seg_a), len(seg_b))
+                pad_a = seg_a + FULLWIDTH_SPACE * (max_len - len(seg_a))
+                pad_b = seg_b + FULLWIDTH_SPACE * (max_len - len(seg_b))
+                buf_a.append(pad_a)
+                buf_b.append(pad_b)
+                for ra_start, ra_end in ranges_a:
+                    h_a.append((pos_a + ra_start, pos_a + ra_end, 'change'))
+                for rb_start, rb_end in ranges_b:
+                    h_b.append((pos_b + rb_start, pos_b + rb_end, 'change'))
+                pos_a += max_len
+                pos_b += max_len
+            elif tag == 'delete':
+                buf_a.append(seg_a)
+                buf_b.append(FULLWIDTH_SPACE * len(seg_a))
+                if sa < ea:
+                    h_a.append((pos_a + (sa - i1), pos_a + (ea - i1), 'remove'))
+                pos_a += len(seg_a)
+                pos_b += len(seg_a)
+            elif tag == 'insert':
+                buf_a.append(FULLWIDTH_SPACE * len(seg_b))
+                buf_b.append(seg_b)
+                if sb < eb:
+                    h_b.append((pos_b + (sb - j1), pos_b + (eb - j1), 'add'))
+                pos_a += len(seg_b)
+                pos_b += len(seg_b)
+        text_a = ''.join(buf_a)
+        text_b = ''.join(buf_b)
+        result.append((text_a, text_b, h_a, h_b))
+    return result
 
 
 def apply_highlights_to_text_widget(widget: tk.Text, text: str, highlights: list):
@@ -447,6 +565,7 @@ class MainWindow:
         self.file_list_data: list = []
         self.show_normalized = tk.BooleanVar(value=True)
         self.use_aligned = tk.BooleanVar(value=True)
+        self.use_unified_diff = tk.BooleanVar(value=False)
         self.ignore_filler = tk.BooleanVar(value=False)
         self.filter_filler_export = tk.BooleanVar(value=False)  # 默认不勾选=不过滤；勾选=过滤仅语气词差异
         self.use_rich_text_export = tk.BooleanVar(value=True)
@@ -519,38 +638,55 @@ class MainWindow:
 
         # ========== 底部：内容对比（左右分块） ==========
         content_frame = ttk.Frame(main_paned)
-        main_paned.add(content_frame, weight=1)
+        main_paned.add(content_frame, weight=2)  # 内容区权重更大，确保对比内容有足够显示空间
+
+        content_frame.columnconfigure(0, weight=1)
+        content_frame.rowconfigure(2, weight=1)
 
         content_toolbar = ttk.Frame(content_frame, padding=2)
-        content_toolbar.pack(fill=tk.X)
-        content_toolbar.columnconfigure(3, weight=1)
-        ttk.Checkbutton(
-            content_toolbar,
-            text='显示归一化内容（忽略换行/标点）',
-            variable=self.show_normalized,
-            command=self._refresh_content
-        ).grid(row=0, column=0, sticky='w')
-        ttk.Checkbutton(
-            content_toolbar,
-            text='空白对齐',
-            variable=self.use_aligned,
-            command=self._on_display_option_change
-        ).grid(row=0, column=1, sticky='w', padx=(8, 0))
-        ttk.Checkbutton(
-            content_toolbar,
-            text='忽略语气词（啊呢吧哦嗯等）',
-            variable=self.ignore_filler,
-            command=self._on_ignore_filler_change
-        ).grid(row=0, column=2, sticky='w', padx=(8, 0))
-        self.content_hint = ttk.Label(content_toolbar, text='双击文件查看内容对比', foreground='gray')
-        self.content_hint.grid(row=0, column=3, sticky='w', padx=8)
+        content_toolbar.grid(row=0, column=0, sticky='ew')
+        content_toolbar.columnconfigure(1, weight=1)
+        # 左侧：选项
+        left_tb = ttk.Frame(content_toolbar)
+        left_tb.grid(row=0, column=0, sticky='w')
+        ttk.Checkbutton(left_tb, text='显示归一化内容（忽略换行/标点）', variable=self.show_normalized, command=self._refresh_content).pack(side=tk.LEFT)
+        ttk.Checkbutton(left_tb, text='空白对齐', variable=self.use_aligned, command=self._on_display_option_change).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(left_tb, text='上下交错 (Unified Diff)', variable=self.use_unified_diff, command=self._on_unified_diff_change).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(left_tb, text='忽略语气词（啊呢吧哦嗯等）', variable=self.ignore_filler, command=self._on_ignore_filler_change).pack(side=tk.LEFT, padx=(8, 0))
+        # 右侧：图例 + 按钮
+        right_tb = ttk.Frame(content_toolbar)
+        right_tb.grid(row=0, column=2, sticky='e')
+        ttk.Label(right_tb, text='图例:', font=('', 8)).pack(side=tk.LEFT, padx=(0, 4))
+        for lbl, bg in [('删除', '#ffcdd2'), ('新增', '#c8e6c9'), ('修改', '#fff9c4')]:
+            f = ttk.Frame(right_tb)
+            f.pack(side=tk.LEFT, padx=2)
+            tk.Label(f, text='  ', bg=bg, width=2).pack(side=tk.LEFT)
+            ttk.Label(f, text=lbl, font=('', 8)).pack(side=tk.LEFT)
+        ttk.Button(right_tb, text='◀ 上一差异', width=10, command=self._prev_diff).pack(side=tk.LEFT, padx=2)
+        ttk.Button(right_tb, text='下一差异 ▶', width=10, command=self._next_diff).pack(side=tk.LEFT, padx=2)
+        self.root.bind('<F3>', lambda e: self._next_diff())
 
-        content_paned = ttk.PanedWindow(content_frame, orient=tk.HORIZONTAL)
-        content_paned.pack(fill=tk.BOTH, expand=True)
+        # 第二行：对比文件 + CER（单独一行，完整显示）
+        info_row = ttk.Frame(content_frame, padding=(0, 4))
+        info_row.grid(row=1, column=0, sticky='ew')
+        info_row.columnconfigure(1, weight=1)
+        ttk.Label(info_row, text='对比文件:', font=('', 9)).grid(row=0, column=0, sticky='w', padx=(0, 4))
+        self.file_hint_label = ttk.Label(info_row, text='双击文件查看内容对比', foreground='gray', font=('Consolas', 9))
+        self.file_hint_label.grid(row=0, column=1, sticky='w')
+        self.cer_label = ttk.Label(info_row, text='', foreground='#333', font=('Consolas', 9))
+        self.cer_label.grid(row=0, column=2, sticky='e', padx=(16, 0))
+
+        self.content_container = ttk.Frame(content_frame)
+        self.content_container.grid(row=2, column=0, sticky='nsew')
+        self.content_container.columnconfigure(0, weight=1)
+        self.content_container.rowconfigure(0, weight=1)
+
+        self.content_paned = ttk.PanedWindow(self.content_container, orient=tk.HORIZONTAL)
+        self.content_paned.pack(fill=tk.BOTH, expand=True)
 
         # 左：文件内容
-        left_content = ttk.LabelFrame(content_paned, text='内容 A', padding=4)
-        content_paned.add(left_content, weight=1)
+        left_content = ttk.LabelFrame(self.content_paned, text='内容 A', padding=4)
+        self.content_paned.add(left_content, weight=1)
         self.text_a = tk.Text(left_content, wrap=tk.WORD, font=('Consolas', 10), padx=8, pady=8,
                               bg='#fafafa', relief=tk.FLAT, highlightthickness=0, insertbackground='#333')
         scroll_ta = ttk.Scrollbar(left_content, command=self.text_a.yview)
@@ -559,8 +695,8 @@ class MainWindow:
         self.text_a.config(yscrollcommand=scroll_ta.set)
 
         # 右：文件内容
-        right_content = ttk.LabelFrame(content_paned, text='内容 B', padding=4)
-        content_paned.add(right_content, weight=1)
+        right_content = ttk.LabelFrame(self.content_paned, text='内容 B', padding=4)
+        self.content_paned.add(right_content, weight=1)
         self.text_b = tk.Text(right_content, wrap=tk.WORD, font=('Consolas', 10), padx=8, pady=8,
                               bg='#fafafa', relief=tk.FLAT, highlightthickness=0, insertbackground='#333')
         scroll_tb = ttk.Scrollbar(right_content, command=self.text_b.yview)
@@ -575,28 +711,24 @@ class MainWindow:
         self.text_b.tag_configure('remove', background='#ffcdd2')
         self.text_b.tag_configure('change', background='#fff9c4')
 
+        # Unified Diff 单文本框（上下交错）
+        self.unified_frame = ttk.LabelFrame(self.content_container, text='内容对比', padding=4)
+        self.text_unified = tk.Text(self.unified_frame, wrap=tk.WORD, font=('Consolas', 10), padx=8, pady=8,
+                                    bg='#fafafa', relief=tk.FLAT, highlightthickness=0, insertbackground='#333')
+        scroll_unified = ttk.Scrollbar(self.unified_frame, command=self.text_unified.yview)
+        self.text_unified.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_unified.pack(side=tk.RIGHT, fill=tk.Y)
+        self.text_unified.config(yscrollcommand=scroll_unified.set)
+        self.text_unified.tag_configure('remove', background='#ffcdd2')
+        self.text_unified.tag_configure('change', background='#fff9c4')
+        self.text_unified.tag_configure('add', background='#c8e6c9')
+        self.text_unified.tag_configure('sep', foreground='#999', font=('Consolas', 9))
+        self.text_unified.tag_configure('prefix', foreground='#666')
+
         self._sync_scroll_bind()
 
-        legend_frame = ttk.Frame(content_toolbar)
-        legend_frame.grid(row=0, column=4, sticky='e', padx=8)
-        ttk.Label(legend_frame, text='图例:', font=('', 8)).pack(side=tk.LEFT, padx=(0, 4))
-        for lbl, bg in [('删除', '#ffcdd2'), ('新增', '#c8e6c9'), ('修改', '#fff9c4')]:
-            f = ttk.Frame(legend_frame)
-            f.pack(side=tk.LEFT, padx=2)
-            tk.Label(f, text='  ', bg=bg, width=2).pack(side=tk.LEFT)
-            ttk.Label(f, text=lbl, font=('', 8)).pack(side=tk.LEFT)
-
         self._diff_positions: list = []
-        diff_btn_frame = ttk.Frame(content_toolbar)
-        diff_btn_frame.grid(row=0, column=5, sticky='e', padx=4)
-        ttk.Button(diff_btn_frame, text='◀ 上一差异', width=10, command=self._prev_diff).pack(side=tk.LEFT, padx=2)
-        ttk.Button(diff_btn_frame, text='下一差异 ▶', width=10, command=self._next_diff).pack(side=tk.LEFT, padx=2)
-        self.root.bind('<F3>', lambda e: self._next_diff())
-
         self._content_cache: dict = {}
-
-        self.cer_label = ttk.Label(content_toolbar, text='', foreground='gray', font=('', 8))
-        self.cer_label.grid(row=0, column=6, sticky='w', padx=8)
 
         # 状态栏
         status_frame = ttk.Frame(self.root)
@@ -786,7 +918,8 @@ class MainWindow:
     def _clear_content(self):
         self.text_a.delete('1.0', tk.END)
         self.text_b.delete('1.0', tk.END)
-        self.content_hint.config(text='双击文件查看内容对比', foreground='gray')
+        self.text_unified.delete('1.0', tk.END)
+        self.file_hint_label.config(text='双击文件查看内容对比', foreground='gray')
         self.cer_label.config(text='')
         self._diff_positions = []
 
@@ -807,7 +940,7 @@ class MainWindow:
 
         if not pa or not pb:
             self._clear_content()
-            self.content_hint.config(text=f'「{name}」仅存在于一侧，无法对比内容', foreground='gray')
+            self.file_hint_label.config(text=f'{name}（仅存在于一侧，无法对比）', foreground='gray')
             return
 
         ignore_f = self.ignore_filler.get()
@@ -818,7 +951,7 @@ class MainWindow:
             self._apply_content(c[0], c[1], c[2], c[3], c[4], c[5], name, c[6] if len(c) > 6 else None, c[7] if len(c) > 7 else None)
             return
 
-        self.content_hint.config(text=f'加载中: {name}...', foreground='')
+        self.file_hint_label.config(text=f'加载中: {name}...', foreground='')
         self.root.update_idletasks()
         try:
             raw_a = pa.read_text(encoding='utf-8', errors='replace')
@@ -839,7 +972,7 @@ class MainWindow:
     def _apply_content(self, raw_a, raw_b, norm_a, norm_b, h_a, h_b, name, orig_norm_a=None, orig_norm_b=None):
         """应用加载完成的内容。norm_a/norm_b 为展示用（可能为对齐后），orig_norm 用于 CER 计算"""
         self._last_content = (raw_a, raw_b, norm_a, norm_b, h_a, h_b)
-        self.content_hint.config(text=f'对比: {name}', foreground='')
+        self.file_hint_label.config(text=name, foreground='')
         orig_a = orig_norm_a if orig_norm_a is not None else norm_a
         orig_b = orig_norm_b if orig_norm_b is not None else norm_b
         self._diff_positions = [(h[0], h[0]) for h in h_a] + [(h[0], h[0]) for h in h_b]
@@ -864,11 +997,14 @@ class MainWindow:
 
     def _apply_content_error(self, err_msg: str, name: str):
         """加载失败"""
+        msg = f'读取失败: {err_msg}'
         self.text_a.delete('1.0', tk.END)
-        self.text_a.insert('1.0', f'读取失败: {err_msg}')
+        self.text_a.insert('1.0', msg)
         self.text_b.delete('1.0', tk.END)
-        self.text_b.insert('1.0', f'读取失败: {err_msg}')
-        self.content_hint.config(text=f'对比: {name} (失败)', foreground='#c00')
+        self.text_b.insert('1.0', msg)
+        self.text_unified.delete('1.0', tk.END)
+        self.text_unified.insert('1.0', msg)
+        self.file_hint_label.config(text=f'{name}（读取失败）', foreground='#c00')
         self.cer_label.config(text='')
 
     def _on_ignore_filler_change(self):
@@ -906,16 +1042,70 @@ class MainWindow:
         else:
             self._refresh_content()
 
+    def _on_unified_diff_change(self):
+        """上下交错切换：切换布局并刷新内容"""
+        self._toggle_content_layout()
+        if hasattr(self, '_last_content'):
+            self._refresh_content()
+        elif self.file_list_data and (self.list_a.curselection() or self.list_b.curselection()):
+            self._load_selected()
+
+    def _toggle_content_layout(self):
+        """切换左右对照 / 上下交错布局"""
+        if self.use_unified_diff.get():
+            self.content_paned.pack_forget()
+            self.unified_frame.pack(fill=tk.BOTH, expand=True)
+        else:
+            self.unified_frame.pack_forget()
+            self.content_paned.pack(fill=tk.BOTH, expand=True)
+
     def _refresh_content(self):
         if not hasattr(self, '_last_content'):
             return
         raw_a, raw_b, norm_a, norm_b, h_a, h_b = self._last_content
-        if self.show_normalized.get():
-            apply_highlights_to_text_widget(self.text_a, norm_a, h_a)
-            apply_highlights_to_text_widget(self.text_b, norm_b, h_b)
+        if self.use_unified_diff.get():
+            self._render_unified_diff(norm_a, norm_b)
         else:
-            apply_highlights_to_text_widget(self.text_a, raw_a, [])
-            apply_highlights_to_text_widget(self.text_b, raw_b, [])
+            if self.show_normalized.get():
+                apply_highlights_to_text_widget(self.text_a, norm_a, h_a)
+                apply_highlights_to_text_widget(self.text_b, norm_b, h_b)
+            else:
+                apply_highlights_to_text_widget(self.text_a, raw_a, [])
+                apply_highlights_to_text_widget(self.text_b, raw_b, [])
+
+    def _render_unified_diff(self, norm_a: str, norm_b: str):
+        """第四阶段：将片段对渲染到单文本框"""
+        chunks = compute_unified_diff_chunks(norm_a, norm_b, chunk_size=45)
+        self.text_unified.config(state=tk.NORMAL)
+        self.text_unified.delete('1.0', tk.END)
+        line_start = 0
+        self._diff_positions = []
+        for i, (text_a, text_b, h_a, h_b) in enumerate(chunks, 1):
+            sep = f'------ 识别片段 {i:02d} ------\n'
+            self._diff_positions.append((line_start, line_start))
+            self.text_unified.insert(tk.END, sep)
+            self.text_unified.tag_add('sep', f'1.0+{line_start}c', f'1.0+{line_start + len(sep)}c')
+            line_start += len(sep)
+            prefix_a = '【标准】: '
+            prefix_b = '【识别】: '
+            self.text_unified.insert(tk.END, prefix_a)
+            self.text_unified.tag_add('prefix', f'1.0+{line_start}c', f'1.0+{line_start + len(prefix_a)}c')
+            line_start += len(prefix_a)
+            pos_a = line_start
+            self.text_unified.insert(tk.END, text_a + '\n')
+            for start, end, tag in h_a:
+                if start < end:
+                    self.text_unified.tag_add(tag, f'1.0+{pos_a + start}c', f'1.0+{pos_a + end}c')
+            line_start += len(text_a) + 1
+            self.text_unified.insert(tk.END, prefix_b)
+            self.text_unified.tag_add('prefix', f'1.0+{line_start}c', f'1.0+{line_start + len(prefix_b)}c')
+            line_start += len(prefix_b)
+            pos_b = line_start
+            self.text_unified.insert(tk.END, text_b + '\n\n')
+            for start, end, tag in h_b:
+                if start < end:
+                    self.text_unified.tag_add(tag, f'1.0+{pos_b + start}c', f'1.0+{pos_b + end}c')
+            line_start += len(text_b) + 2
 
     def _sync_scroll_bind(self):
         """绑定两侧文本框同步滚动"""
@@ -971,8 +1161,11 @@ class MainWindow:
 
     def _scroll_to_diff(self, idx: int):
         pos_a, pos_b = self._diff_positions[idx]
-        self.text_a.see(f'1.0+{pos_a}c')
-        self.text_b.see(f'1.0+{pos_b}c')
+        if self.use_unified_diff.get():
+            self.text_unified.see(f'1.0+{pos_a}c')
+        else:
+            self.text_a.see(f'1.0+{pos_a}c')
+            self.text_b.see(f'1.0+{pos_b}c')
 
 
 def main():
