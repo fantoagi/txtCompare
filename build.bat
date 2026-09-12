@@ -4,7 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo Installing Python dependencies...
-python -m pip install pyinstaller openpyxl
+python -m pip install -r requirements.txt pyinstaller
 if %errorlevel% neq 0 (
     echo Failed to install dependencies. Check Python and pip in PATH.
     pause
@@ -13,7 +13,7 @@ if %errorlevel% neq 0 (
 
 echo.
 echo Building Windows executable...
-python -m PyInstaller --noconfirm --onefile --windowed --name txt_compare --hidden-import openpyxl txt_compare.py
+python -m PyInstaller --noconfirm --clean txt_compare.spec
 if %errorlevel% neq 0 (
     echo Build failed.
     pause

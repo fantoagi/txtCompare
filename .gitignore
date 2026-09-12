@@ -22,3 +22,5 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+!txt_compare.spec
