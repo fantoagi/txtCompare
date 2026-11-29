@@ -132,6 +132,37 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertEqual(confusion_pairs(dataset)[0]['ref'], '招')
         self.assertEqual(file_rankings(dataset)[0]['filename'], '1.txt')
 
+    def test_file_rankings_are_full_and_zero_cer_is_not_top(self):
+        a = ROOT / 'a'; b = ROOT / 'b'; a.mkdir(); b.mkdir()
+        for i in range(205):
+            name = f'{i:03}.txt'
+            text = '参考文本'
+            (a / name).write_text(text, encoding='utf-8')
+            (b / name).write_text(text if i == 204 else text + '错', encoding='utf-8')
+        dataset = evaluate_dataset(a, b, Options(unicode_form='NFKC', raw_cer=False))
+        rows = file_rankings(dataset)
+        self.assertEqual(len(rows), 205)
+        self.assertEqual(rows[0]['filename'], '000.txt')
+        self.assertEqual(rows[-1]['filename'], '204.txt')
+
+    def test_export_file_rankings_are_not_truncated_at_200(self):
+        from asr_export import export_workbook
+        a = ROOT / 'a'; b = ROOT / 'b'; a.mkdir(); b.mkdir()
+        for i in range(201):
+            name = f'{i:03}.txt'
+            (a / name).write_text('参考文本', encoding='utf-8')
+            (b / name).write_text('参考文本错', encoding='utf-8')
+        dataset = evaluate_dataset(a, b, Options(unicode_form='NFKC', raw_cer=False))
+        output = ROOT / 'report.xlsx'
+        export_workbook(dataset, output, rich=False)
+        from openpyxl import load_workbook
+        workbook = load_workbook(output, read_only=True, data_only=True)
+        try:
+            row_count = sum(1 for _ in workbook['文件排行'].iter_rows())
+            self.assertEqual(row_count, 202)
+        finally:
+            workbook.close()
+
     def test_raw_highlight_and_jump_uses_raw_offsets(self):
         raw_a, raw_b = '甲，乙', '甲，丙'
         norm_a, norm_b = t.normalize_for_compare(raw_a), t.normalize_for_compare(raw_b)
@@ -151,3 +182,71 @@ if __name__ == '__main__': unittest.main()
 
 
 
+
+
+class OptimizationRegressionTests(unittest.TestCase):
+    def setUp(self):
+        if ROOT.exists():
+            shutil.rmtree(ROOT)
+        ROOT.mkdir()
+
+    def tearDown(self):
+        if ROOT.exists():
+            shutil.rmtree(ROOT)
+
+    def test_banded_align_matches_exact_dp(self):
+        import random
+        from asr_core import _banded_align, _small_align, merge_ops, statistics
+        rng = random.Random(2026)
+        alphabet = '甲乙丙丁戊己庚辛'
+        for _ in range(15):
+            ref = ''.join(rng.choices(alphabet, k=rng.randint(220, 260)))
+            hyp_list = list(ref)
+            for _ in range(rng.randint(0, 10)):
+                pos = rng.randint(0, max(0, len(hyp_list) - 1))
+                op = rng.choice(['sub', 'del', 'ins'])
+                if op == 'sub' and hyp_list:
+                    hyp_list[pos] = rng.choice(alphabet)
+                elif op == 'del' and hyp_list:
+                    hyp_list.pop(pos)
+                else:
+                    hyp_list.insert(pos, rng.choice(alphabet))
+            hyp = ''.join(hyp_list)
+            base = len(ref) + len(hyp) + 1
+            expected = merge_ops(_small_align(ref, hyp, 0, 0, base, None))
+            banded = _banded_align(ref, hyp, 0, 0, base, None)
+            self.assertIsNotNone(banded)
+            self.assertEqual(
+                statistics(merge_ops(banded), len(ref)),
+                statistics(expected, len(ref)),
+            )
+
+    def test_token_mode_uses_default_and_custom_phrases(self):
+        from asr_core import make_evaluation_options, normalize
+        opts = make_evaluation_options(filler_mode='token')
+        self.assertEqual(normalize('那个，今天开盘。', opts).text, '今天开盘')
+        custom_opts = make_evaluation_options(filler_mode='token', fillers='然后, 就是说')
+        self.assertEqual(normalize('就是说，今天开盘。', custom_opts).text, '今天开盘')
+
+    def test_filter_and_sort_file_rows(self):
+        from asr_core import make_evaluation_options
+        a, b = ROOT / 'a', ROOT / 'b'
+        a.mkdir()
+        b.mkdir()
+        (a / 'low.txt').write_text('甲乙丙丁', encoding='utf-8')
+        (b / 'low.txt').write_text('甲乙丙戊', encoding='utf-8')  # 25%
+        (a / 'high.txt').write_text('甲乙', encoding='utf-8')
+        (b / 'high.txt').write_text('丙丁', encoding='utf-8')      # 100%
+        (a / 'same.txt').write_text('完全一致', encoding='utf-8')
+        (b / 'same.txt').write_text('完全一致', encoding='utf-8')  # 0%
+        (a / 'only_a.txt').write_text('缺失', encoding='utf-8')
+
+        ds = evaluate_dataset(a, b, make_evaluation_options())
+        by_name = {s.pair.name: s for s in ds.summaries}
+        rows = [(s.pair.name, s.pair.path_a, s.pair.path_b, s.pair.status) for s in ds.summaries]
+
+        only_diff = t.filter_and_sort_file_rows(rows, by_name, status_filter='diff', sort_mode='cer_desc')
+        self.assertEqual([r[0] for r in only_diff], ['high.txt', 'low.txt'])
+
+        only_issues = t.filter_and_sort_file_rows(rows, by_name, status_filter='issues')
+        self.assertEqual([r[0] for r in only_issues], ['only_a.txt'])

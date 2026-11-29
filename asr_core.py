@@ -11,7 +11,9 @@ import threading
 import unicodedata
 
 DEFAULT_FILLERS = tuple('啊呢吧哦嗯噢呃嘿喃嘛呀哎唉哈')
+DEFAULT_TOKEN_FILLERS = DEFAULT_FILLERS + ('那个', '就是', '然后', '你知道')
 SMALL_MATRIX_CELLS = 250_000
+MAX_BANDED_CELLS = 8_000_000
 
 
 class Cancelled(Exception):
@@ -21,6 +23,31 @@ class Cancelled(Exception):
 def checkpoint(cancel=None):
     if cancel is not None and cancel.is_set():
         raise Cancelled('操作已取消')
+
+
+def parse_filler_words(raw_text, filler_mode='character'):
+    """Parse user-provided filler list (separated by whitespace or commas)."""
+    if raw_text is None:
+        return DEFAULT_TOKEN_FILLERS if filler_mode == 'token' else DEFAULT_FILLERS
+    if isinstance(raw_text, (list, tuple, set, frozenset)):
+        items = [str(x).strip() for x in raw_text if str(x).strip()]
+    else:
+        items = [x.strip() for x in re.split(r'[\s,，、;；]+', str(raw_text).strip()) if x.strip()]
+    if not items:
+        return DEFAULT_TOKEN_FILLERS if filler_mode == 'token' else DEFAULT_FILLERS
+    # Deduplicate while preserving order
+    seen = set()
+    ordered = []
+    for item in items:
+        if filler_mode == 'character' and len(item) > 1:
+            for ch in item:
+                if ch not in seen:
+                    seen.add(ch)
+                    ordered.append(ch)
+        elif item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return tuple(ordered)
 
 
 @dataclass(frozen=True)
@@ -33,7 +60,7 @@ class Options:
     fillers: tuple = DEFAULT_FILLERS
     filter_filler_diffs: bool = False
     include_missing: bool = False
-    raw_cer: bool = True
+    raw_cer: bool = False
     encoding_a: str = 'auto'
     encoding_b: str = 'auto'
 
@@ -66,12 +93,17 @@ class Normalized:
 
 
 def make_evaluation_options(*, filler_mode='off', filter_filler_diffs=False,
-                            encoding_a='utf-8', encoding_b='utf-8', raw_cer=True,
-                            include_missing=False):
+                            encoding_a='utf-8', encoding_b='utf-8', raw_cer=False,
+                            include_missing=False, fillers=None):
     """统一产品评测口径；GUI、命令行和测试应复用此入口。"""
+    if fillers is None:
+        resolved_fillers = DEFAULT_TOKEN_FILLERS if filler_mode == 'token' else DEFAULT_FILLERS
+    else:
+        resolved_fillers = parse_filler_words(fillers, filler_mode=filler_mode)
     return Options(ignore_whitespace=True, ignore_punctuation=True,
                    unicode_form='NFKC', ignore_case=False,
-                   filler_mode=filler_mode, filter_filler_diffs=filter_filler_diffs,
+                   filler_mode=filler_mode, fillers=resolved_fillers,
+                   filter_filler_diffs=filter_filler_diffs,
                    include_missing=include_missing, raw_cer=raw_cer,
                    encoding_a=encoding_a, encoding_b=encoding_b)
 
@@ -281,6 +313,75 @@ def _small_align(a, b, ao, bo, base, cancel):
     return list(reversed(ops))
 
 
+def _banded_align(a, b, ao, bo, base, cancel):
+    """Exact banded Levenshtein with doubling band width.
+
+    Any path stepping outside |j - i| <= k performs at least k + 1 indels, so its
+    cost is >= (k + 1) * gap. Whenever the best banded cost is strictly below
+    (k + 1) * gap, the banded path is mathematically guaranteed globally optimal
+    under both primary edit distance and secondary minimum-indel tie-breaking.
+    Returns None if the texts diverge too much for the banded memory budget,
+    signaling the caller to fall back to linear-space Hirschberg.
+    """
+    n, m = len(a), len(b)
+    gap = base + 1
+    diff = abs(n - m)
+    k = max(32, diff * 2 + 16)
+    max_k = min(n, m)
+    while True:
+        width = 2 * k + 1
+        if k >= max_k or n * width > MAX_BANDED_CELLS:
+            return None
+        directions = bytearray(n * width)
+        inf = (n + m + 2) * gap
+        prev = [inf] * (m + 1)
+        for j in range(min(m, k) + 1):
+            prev[j] = j * gap
+        for i in range(1, n + 1):
+            checkpoint(cancel)
+            ca = a[i - 1]
+            j_min = max(1, i - k)
+            j_max = min(m, i + k)
+            cur = [inf] * (m + 1)
+            if i <= k:
+                cur[0] = i * gap
+            row_offset = (i - 1) * width + k - i
+            for j in range(j_min, j_max + 1):
+                best = prev[j - 1] + (0 if ca == b[j - 1] else base)
+                action = 0
+                del_cost = prev[j] + gap
+                if del_cost < best:
+                    best, action = del_cost, 1
+                ins_cost = cur[j - 1] + gap
+                if ins_cost < best:
+                    best, action = ins_cost, 2
+                cur[j] = best
+                directions[row_offset + j] = action
+            prev = cur
+        if prev[m] < (k + 1) * gap:
+            ops = []
+            i, j = n, m
+            while i or j:
+                if i and j:
+                    action = directions[(i - 1) * width + (j - i + k)]
+                else:
+                    action = 1 if i else 2
+                if action == 0:
+                    ops.append(Op('equal' if a[i - 1] == b[j - 1] else 'replace',
+                                  ao + i - 1, ao + i, bo + j - 1, bo + j))
+                    i -= 1
+                    j -= 1
+                elif action == 1:
+                    ops.append(Op('delete', ao + i - 1, ao + i, bo + j, bo + j))
+                    i -= 1
+                else:
+                    ops.append(Op('insert', ao + i, ao + i, bo + j - 1, bo + j))
+                    j -= 1
+            ops.reverse()
+            return ops
+        k *= 2
+
+
 def _hirschberg(a, b, ao, bo, base, cancel):
     checkpoint(cancel)
     n, m = len(a), len(b)
@@ -304,8 +405,9 @@ def _hirschberg(a, b, ao, bo, base, cancel):
 def align(ref, hyp, cancel=None):
     """Exact Levenshtein with a secondary minimum-indel objective; never approximate.
 
-    Small blocks use compact byte backtrace; large blocks use linear-space Hirschberg.
-    Common edges are removed first to accelerate near-identical ASR transcripts.
+    Common edges are trimmed first. Medium/large near-identical ASR transcripts use
+    exact doubling-band DP; strongly divergent long blocks fall back to linear-space
+    Hirschberg.
     """
     checkpoint(cancel)
     n, m = len(ref), len(hyp)
@@ -320,6 +422,13 @@ def align(ref, hyp, cancel=None):
     ops = [Op('equal', 0, prefix, 0, prefix)] if prefix else []
     a, b = ref[prefix:n-suffix], hyp[prefix:m-suffix]
     base = n + m + 1
+    if a and b and len(a) * len(b) > 40_000:
+        banded = _banded_align(a, b, prefix, prefix, base, cancel)
+        if banded is not None:
+            ops.extend(banded)
+            if suffix:
+                ops.append(Op('equal', n-suffix, n, m-suffix, m))
+            return merge_ops(ops)
     if len(b) > len(a):
         transposed = _hirschberg(b, a, prefix, prefix, base, cancel)
         tags = {'equal':'equal', 'replace':'replace', 'insert':'delete', 'delete':'insert'}
@@ -612,4 +721,3 @@ def export_rows(result, include_ignored=False):
                'error_type': {'replace':'替换 (Sub)', 'delete':'删除 (Del)', 'insert':'插入 (Ins)', 'ignored':'忽略 (Ignored)'}[op.tag],
                'ref_seg': result.ref.text[op.a1:op.a2], 'hyp_seg': result.hyp.text[op.b1:op.b2],
                'ref': ca, 'hyp': cb, 'op': op}
-

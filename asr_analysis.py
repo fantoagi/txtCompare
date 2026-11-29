@@ -44,12 +44,20 @@ def file_rankings(dataset, limit=None):
         if not summary.included or not summary.stats:
             continue
         stats = summary.stats
+        evaluation = summary.evaluation
         rows.append({'filename': summary.pair.name, 'status': summary.pair.status,
                      'cer': stats['cer'], 'content_cer': stats.get('content_cer'), 'errors': stats['errors'],
-                     'ref_len': stats['ref_len'], 'substitutions': stats['substitutions'],
-                     'deletions': stats['deletions'], 'insertions': stats['insertions'],
+                     'ref_len': stats['ref_len'],
+                     'ref_len_raw': len(evaluation.ref.raw) if evaluation is not None else None,
+                     'hyp_len': len(evaluation.hyp.text) if evaluation is not None else None,
+                     'hyp_len_raw': len(evaluation.hyp.raw) if evaluation is not None else None,
+                     'substitutions': stats['substitutions'], 'deletions': stats['deletions'],
+                     'insertions': stats['insertions'],
                      'filtered': max(0, (summary.strict_stats or {}).get('errors', 0)-stats['errors'])})
-    return sorted(rows, key=lambda x: (x['cer'] is not None, x['cer'] or float('inf'), x['errors']), reverse=True)[:limit]
+    # None CER (例如空参考) 排在最后；不能用 `cer or inf`，否则 CER=0 会被当成无值。
+    return sorted(rows, key=lambda x: (x['cer'] is not None,
+                                       x['cer'] if x['cer'] is not None else -1,
+                                       x['errors']), reverse=True)[:limit]
 
 
 def error_type_totals(dataset):
