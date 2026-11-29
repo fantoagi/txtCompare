@@ -221,6 +221,46 @@ class OptimizationRegressionTests(unittest.TestCase):
                 statistics(expected, len(ref)),
             )
 
+    def test_banded_large_near_identical_does_not_fall_back(self):
+        # 回归：万字级近相似转写必须在带状内命中，不得回退 O(n^2) Hirschberg（性能悬崖）
+        import random
+        from asr_core import _banded_align, merge_ops, statistics
+        rng = random.Random(77)
+        alphabet = '甲乙丙丁戊己庚辛壬癸'
+        n = 12000
+        ref = ''.join(rng.choices(alphabet, k=n))
+        chars = list(ref)
+        edits = 20
+        for _ in range(edits):
+            pos = rng.randint(0, len(chars) - 1)
+            kind = rng.choice(['sub', 'del', 'ins'])
+            if kind == 'sub':
+                chars[pos] = rng.choice(alphabet)
+            elif kind == 'del':
+                chars.pop(pos)
+            else:
+                chars.insert(pos, rng.choice(alphabet))
+        hyp = ''.join(chars)
+        banded = _banded_align(ref, hyp, 0, 0, n + len(hyp) + 1, None)
+        self.assertIsNotNone(banded)
+        errors = statistics(merge_ops(banded), n)['errors']
+        self.assertGreaterEqual(errors, 1)
+        self.assertLessEqual(errors, edits)  # Levenshtein 距离不超过人为施加的编辑数
+
+    def test_banded_strong_divergence_still_falls_back(self):
+        # 回归：无交集强分歧文本仍应返回 None 交由 Hirschberg，且最终结果正确（全替换）
+        import random
+        from asr_core import _banded_align, align, statistics
+        rng = random.Random(88)
+        n = 800
+        ref = ''.join(rng.choices('甲乙丙丁戊', k=n))
+        hyp = ''.join(rng.choices('子丑寅卯辰', k=n))  # 字符集无交集
+        self.assertIsNone(_banded_align(ref, hyp, 0, 0, n + n + 1, None))
+        stats = statistics(align(ref, hyp), n)
+        self.assertEqual(stats['errors'], n)
+        self.assertEqual((stats['substitutions'], stats['deletions'], stats['insertions']),
+                         (n, 0, 0))
+
     def test_token_mode_uses_default_and_custom_phrases(self):
         from asr_core import make_evaluation_options, normalize
         opts = make_evaluation_options(filler_mode='token')

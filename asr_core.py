@@ -13,7 +13,11 @@ import unicodedata
 DEFAULT_FILLERS = tuple('啊呢吧哦嗯噢呃嘿喃嘛呀哎唉哈')
 DEFAULT_TOKEN_FILLERS = DEFAULT_FILLERS + ('那个', '就是', '然后', '你知道')
 SMALL_MATRIX_CELLS = 250_000
-MAX_BANDED_CELLS = 8_000_000
+# directions 是每格 1 字节的 bytearray，该预算同时等于带状对齐的峰值内存（约 57MB）。
+# 放宽到 6000 万可让十万字级近相似转写在 k<=256（约 5100 万格）内命中，避免无谓
+# 回退 O(n^2) Hirschberg；真正强分歧（k 需趋近 max_k）超预算才回退，那时 O(n^2)
+# 是数据固有的计算下界，且会在较小带宽档快速判定，不会白跑完整大矩阵。
+MAX_BANDED_CELLS = 60_000_000
 
 
 class Cancelled(Exception):
@@ -332,33 +336,39 @@ def _banded_align(a, b, ao, bo, base, cancel):
         width = 2 * k + 1
         if k >= max_k or n * width > MAX_BANDED_CELLS:
             return None
+        # 滚动数组只开 width 列：格 (i, j) 映射到列索引 p = j - i + k（范围 0..2k）。
+        # 对角/删除/插入前驱分别落在 prev[p] / prev[p+1] / cur[p-1]，带外恒为 inf。
         directions = bytearray(n * width)
         inf = (n + m + 2) * gap
-        prev = [inf] * (m + 1)
+        prev = [inf] * width
         for j in range(min(m, k) + 1):
-            prev[j] = j * gap
+            prev[j + k] = j * gap
         for i in range(1, n + 1):
             checkpoint(cancel)
             ca = a[i - 1]
             j_min = max(1, i - k)
             j_max = min(m, i + k)
-            cur = [inf] * (m + 1)
+            cur = [inf] * width
             if i <= k:
-                cur[0] = i * gap
-            row_offset = (i - 1) * width + k - i
+                cur[k - i] = i * gap
+            row_offset = (i - 1) * width
             for j in range(j_min, j_max + 1):
-                best = prev[j - 1] + (0 if ca == b[j - 1] else base)
+                p = j - i + k
+                best = prev[p] + (0 if ca == b[j - 1] else base)
                 action = 0
-                del_cost = prev[j] + gap
-                if del_cost < best:
-                    best, action = del_cost, 1
-                ins_cost = cur[j - 1] + gap
-                if ins_cost < best:
-                    best, action = ins_cost, 2
-                cur[j] = best
-                directions[row_offset + j] = action
+                if p + 1 < width:
+                    del_cost = prev[p + 1] + gap
+                    if del_cost < best:
+                        best, action = del_cost, 1
+                if p - 1 >= 0:
+                    ins_cost = cur[p - 1] + gap
+                    if ins_cost < best:
+                        best, action = ins_cost, 2
+                cur[p] = best
+                directions[row_offset + p] = action
             prev = cur
-        if prev[m] < (k + 1) * gap:
+        end = m - n + k
+        if prev[end] < (k + 1) * gap:
             ops = []
             i, j = n, m
             while i or j:
