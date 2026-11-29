@@ -1212,9 +1212,11 @@ class MainWindow:
             sort_mode=self._sort_mode_code(),
         )
         self._render_file_list(visible, restore_filename=selected_name, auto_load=False)
-        # 搜索交互增强：唯一命中直接打开，避免详情区残留上一次查询的文件；
+        # 筛选交互增强：唯一命中直接打开，避免详情区残留上一次查询的文件；
         # 原选中项被过滤掉且不是唯一命中时，清空详情区而不是保留陈旧内容。
-        if self.file_search_var.get():
+        # 搜索框有文本、或状态筛选离开「全部」都会改变可见成员集合，均需处理；
+        # 仅切换排序不改变成员，原选中仍在列表中，故不在此触发。
+        if self.file_search_var.get() or self._status_filter_code() != 'all':
             if len(visible) == 1:
                 self.list_a.selection_clear(0, tk.END)
                 self.list_b.selection_clear(0, tk.END)
